@@ -1,0 +1,4 @@
+interface:
+  display_name: "国际日报"
+  short_description: "生成加密国际舆情日报并更新资源池表格"
+  default_prompt: "Use $international-daily-report to generate the encrypted international daily report, PDF, and updated resource pool from a topics DOCX and old resource pool XLSX."
