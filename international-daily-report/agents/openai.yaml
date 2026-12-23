@@ -1,4 +1,4 @@
 interface:
   display_name: "国际日报"
-  short_description: "生成加密国际舆情日报并更新资源池表格"
-  default_prompt: "Use $international-daily-report to generate the encrypted international daily report, PDF, and updated resource pool from a topics DOCX and old resource pool XLSX."
+  short_description: "用上期资源池筛选六条新选题，顺延刊号，生成四份文件及群发文案"
+  default_prompt: "请用 $international-daily-report 根据上一日资源池检索去重、核对上期期号，生成选题 Word、加密日报 Word 和 PDF、更新后的资源池及可直接复制发群的选题文字。"

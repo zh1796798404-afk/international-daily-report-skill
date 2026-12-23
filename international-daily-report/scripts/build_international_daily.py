@@ -13,14 +13,17 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from copy import copy
-from datetime import date
+from calendar import isleap
+from copy import copy, deepcopy
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Iterable
+from unicodedata import normalize
+from urllib.parse import parse_qsl, unquote, urlsplit
+from zoneinfo import ZoneInfo
 
 
-BASE_ISSUE_DATE = date(2026, 5, 2)
-BASE_ISSUE_NUMBER = 1156
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
+ISSUE_PROPERTY = "InternationalDailyIssue"
 DEFAULT_PASSWORD = "sz22222"
 CHINESE_NUMERALS = "一二三四五六七八九十"
 PASSWORD_ENV_VAR = "INTERNATIONAL_DAILY_PASSWORD"
@@ -38,55 +41,130 @@ def load_runtime_dependencies() -> None:
         missing = exc.name or "required package"
         raise SystemExit(
             f"Missing dependency: {missing}. Install with: "
-            f"{sys.executable} -m pip install python-docx openpyxl pypdf "
+            f"{sys.executable} -m pip install python-docx 'openpyxl>=3.1' pypdf "
             "msoffcrypto-tool cryptography"
         ) from exc
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Generate encrypted 日报-MMDD DOCX/PDF and updated resource pool XLSX."
-    )
-    parser.add_argument("--topics", required=True, type=Path, help="选题 DOCX path")
-    parser.add_argument("--pool", required=True, type=Path, help="旧资源池 XLSX path")
-    parser.add_argument("--body-json", required=True, type=Path, help="JSON with paragraphs")
-    parser.add_argument("--out-dir", required=True, type=Path, help="Output directory")
-    parser.add_argument(
-        "--password",
-        default=os.environ.get(PASSWORD_ENV_VAR, DEFAULT_PASSWORD),
-        help=f"Output password. Defaults to ${PASSWORD_ENV_VAR}, then {DEFAULT_PASSWORD}.",
-    )
-    parser.add_argument("--year", type=int, default=2026)
-    parser.add_argument("--issue", type=int, default=None)
-    parser.add_argument(
-        "--template",
-        type=Path,
-        default=Path(__file__).resolve().parents[1] / "assets" / "daily-template.docx",
-    )
-    parser.add_argument(
-        "--render-dir",
-        type=Path,
-        default=None,
-        help="Optional directory for encrypted PDF page PNG render check.",
-    )
-    return parser.parse_args()
+    parser = argparse.ArgumentParser(description="根据前一日资源池编制国际舆情日报")
+    parser.add_argument("--pool", required=True, type=Path, help="上期资源池 XLSX")
+    parser.add_argument("--inspect-pool", action="store_true", help="查看上期刊号和近期已采用选题")
+    parser.add_argument("--body-json", type=Path, help="本期选题和正文，由助手准备")
+    parser.add_argument("--topics", type=Path, help="如已有选题 DOCX，按其标题和链接编制")
+    parser.add_argument("--out-dir", type=Path, help="默认在桌面创建本期文件夹")
+    parser.add_argument("--password", default=os.environ.get(PASSWORD_ENV_VAR, DEFAULT_PASSWORD))
+    parser.add_argument("--year", type=int, help="本期年份，用于跨年或补做历史日报")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--previous-report", type=Path, help="指定上期刊头所在 PDF 或 DOCX")
+    source.add_argument("--previous-issue", type=int, help="已核实的上期期号")
+    source.add_argument("--issue", type=int, help="用户明确指定的本期期号")
+    parser.add_argument("--template", type=Path, default=ASSETS / "daily-template.docx")
+    parser.add_argument("--render-dir", type=Path, help="存放校样的临时目录")
+    args = parser.parse_args()
+    if not args.inspect_pool and not args.body_json:
+        parser.error("生成时须由助手准备 --body-json，选题前可先运行 --inspect-pool")
+    if any(n is not None and n < 1 for n in (args.previous_issue, args.issue)):
+        parser.error("期号必须是正整数")
+    return args
 
 
 def parse_month_day(path: Path) -> tuple[int, int]:
     match = re.search(r"(\d{1,2})月(\d{1,2})日", path.name)
     if not match:
-        raise SystemExit(f"Cannot parse month/day from topics filename: {path.name}")
-    month = int(match.group(1))
-    day = int(match.group(2))
-    date(2026, month, day)  # validates month/day shape independent of configured year
-    return month, day
+        raise SystemExit(f"无法从文件名识别日期：{path.name}")
+    return int(match[1]), int(match[2])
 
 
-def issue_for(year: int, month: int, day: int, explicit_issue: int | None) -> int:
-    if explicit_issue is not None:
-        return explicit_issue
-    target = date(year, month, day)
-    return BASE_ISSUE_NUMBER + (target - BASE_ISSUE_DATE).days
+def report_date(args: argparse.Namespace) -> date:
+    source = args.topics or args.pool
+    month, day = parse_month_day(source)
+    year_in_name = re.search(r"(\d{4})年\d{1,2}月", source.name)
+    year_folder = re.fullmatch(r"(\d{4})(0[1-9]|1[0-2])", args.pool.parent.name)
+    if args.year:
+        year = args.year - int(not args.topics and (month, day) == (12, 31))
+    elif year_in_name:
+        year = int(year_in_name[1])
+    elif year_folder:
+        year = int(year_folder[1])
+        # A December pool can arrive in a January chat folder, or vice versa.
+        if month == 12 and year_folder[2] == "01":
+            year -= 1
+        elif month == 1 and year_folder[2] == "12":
+            year += 1
+    else:
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        years = range(today.year - 1, today.year + 2)
+        choices = [date(y, month, day) for y in years if (month, day) != (2, 29) or isleap(y)]
+        if not choices:
+            raise SystemExit("请根据实际刊年指定 --year")
+        year = min(choices, key=lambda d: abs((today - d).days)).year
+    result = date(year, month, day)
+    return result if args.topics else result + timedelta(days=1)
+
+
+def read_header(path: Path, password: str) -> tuple[date, int]:
+    if path.suffix.lower() == ".pdf":
+        pdf = PdfReader(str(path))
+        if pdf.is_encrypted and not pdf.decrypt(password):
+            raise ValueError("上期 PDF 密码不匹配")
+        text = pdf.pages[0].extract_text()
+    else:
+        if zipfile.is_zipfile(path):
+            doc = Document(path)
+        else:
+            with path.open("rb") as stream:
+                doc_file = msoffcrypto.OfficeFile(stream)
+                doc_file.load_key(password=password)
+                content = io.BytesIO()
+                doc_file.decrypt(content)
+                doc = Document(content)
+        text = doc.paragraphs[0].text
+    header = re.match(r"第(\d+)期(\d{4})年(\d{1,2})月(\d{1,2})日", re.sub(r"\s+", "", text))
+    if not header or int(header[1]) < 1:
+        raise ValueError("刊头未识别")
+    return date(*map(int, header.groups()[1:])), int(header[1])
+
+
+def issue_for(args: argparse.Namespace, target: date, stamp: str) -> tuple[int | None, str]:
+    if args.issue:
+        return args.issue, "指定本期期号"
+    if args.previous_issue:
+        return args.previous_issue + 1, "已核实的上期期号"
+    previous = target - timedelta(days=1)
+    if args.previous_report:
+        when, number = read_header(args.previous_report, args.password)
+        if when != previous:
+            raise SystemExit(f"上期刊头日期为 {when}，预期 {previous}，请核对")
+        return number + 1, str(args.previous_report)
+
+    label = f"{previous.month}月{previous.day}日国际舆情日报"
+    desktop = Path.home() / "Desktop"
+    folders = [args.pool.parent, args.pool.parent.parent / label, desktop / label, desktop]
+    if args.out_dir:
+        folders.append(args.out_dir.parent / label)
+    found = {}
+    for folder in dict.fromkeys(folders):
+        for path in folder.glob(f"日报-{previous:%m%d}*"):
+            if path.suffix.lower() not in (".docx", ".pdf") or not path.is_file():
+                continue
+            try:
+                when, number = read_header(path, args.password)
+            except Exception as exc:
+                print(f"无法读取刊头 {path.name}：{type(exc).__name__}", file=sys.stderr)
+                continue
+            if when == previous:
+                found.setdefault(number, str(path))
+    # Only use a stamp for the exact previous day. It may survive manual Excel edits.
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})/([1-9]\d*)", stamp)
+    if match and match[1] == previous.isoformat():
+        found.setdefault(int(match[2]), "上期资源池文件属性")
+    if len(found) > 1:
+        return None, "上期刊号记录不一致，请核实正式版本并指定 --previous-report 或 --previous-issue"
+    if found:
+        number, source = next(iter(found.items()))
+        return number + 1, source
+    return None, "未找到同日刊头或有效的资源池期号，请先核实上期期号"
 
 
 def clean_title(text: str) -> str:
@@ -125,21 +203,120 @@ def extract_topics(path: Path) -> list[tuple[str, str]]:
     return pairs
 
 
-def load_body(path: Path, expected_count: int) -> list[str]:
+def read_pool(path: Path) -> tuple[list[tuple[str, str]], str]:
+    book = load_workbook(path, read_only=True)
+    try:
+        rows = book.active.iter_rows(min_row=2, max_col=4, values_only=True)
+        published = [
+            (str(title).strip(), str(link or "").strip())
+            for _, title, link, used in rows if title and str(used).strip() == "是"
+        ]
+        stamp = next((p.value for p in book.custom_doc_props if p.name == ISSUE_PROPERTY), "")
+        return published, str(stamp)
+    finally:
+        book.close()
+
+
+def link_key(url: str) -> tuple:
+    parts = urlsplit(url.strip())
+    host = (parts.hostname or "").removeprefix("www.")
+    path = unquote(parts.path).rstrip("/")
+    if host in ("zaobao.com", "zaobao.com.sg"):
+        story = re.search(r"story\d{8}-(\d+)", path)
+        if story:
+            return "zaobao", story[1]
+    if host == "scmp.com":
+        article = re.search(r"/article/(\d+)", path)
+        if article:
+            return host, article[1]
+    query = [(k, v) for k, v in parse_qsl(parts.query)
+             if not k.lower().startswith("utm_") and k.lower() not in {"ref", "fbclid", "gclid"}]
+    return host, path, tuple(sorted(query))
+
+
+def title_key(title: str) -> str:
+    return re.sub(r"[\W_]+", "", normalize("NFKC", title).casefold())
+
+
+def check_topics(topics: list[tuple[str, str]], published: list[tuple[str, str]]) -> None:
+    seen_titles = {title_key(t) for t, _ in published}
+    seen_links = {link_key(link) for _, link in published if is_url(link)}
+    for title, url in topics:
+        if not title_key(title) or re.search(r"[\r\n]", title):
+            raise SystemExit(f"选题标题须为一行有效文字：{title!r}")
+        if not is_url(url) or not urlsplit(url).hostname or re.search(r'[\s"<>]', url):
+            raise SystemExit(f"原文链接无效：{url}")
+        if title_key(title) in seen_titles or link_key(url) in seen_links:
+            raise SystemExit(f"与资源池已采用记录或本期其他选题重复，请换题：{title}")
+        seen_titles.add(title_key(title))
+        seen_links.add(link_key(url))
+
+
+def read_draft(path: Path, supplied: Path | None) -> tuple[list[tuple[str, str]], list[str]]:
     data = json.loads(path.read_text(encoding="utf-8"))
-    paragraphs = data.get("paragraphs")
-    if not isinstance(paragraphs, list) or not all(isinstance(p, str) for p in paragraphs):
-        raise SystemExit('body JSON must be: {"paragraphs": ["一、...", ...]}')
-    paragraphs = [p.strip() for p in paragraphs if p.strip()]
-    if len(paragraphs) != expected_count:
-        raise SystemExit(
-            f"Body paragraph count ({len(paragraphs)}) must match topic count ({expected_count})."
-        )
-    for idx, paragraph in enumerate(paragraphs, start=1):
-        expected = CHINESE_NUMERALS[idx - 1] + "、"
-        if idx <= len(CHINESE_NUMERALS) and not paragraph.startswith(expected):
-            raise SystemExit(f"Paragraph {idx} must start with {expected!r}: {paragraph[:30]}")
-    return paragraphs
+    if supplied:
+        topics = extract_topics(supplied)
+        if "topics" in data and data["topics"] != [list(pair) for pair in topics]:
+            raise SystemExit("选题 Word 和稿件中的标题、链接或顺序不一致")
+    else:
+        pairs = data.get("topics")
+        if not isinstance(pairs, list) or len(pairs) != 6:
+            raise SystemExit("请准备六组 topics，每组为 [标题, 原文链接]")
+        topics = []
+        for pair in pairs:
+            if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
+                raise SystemExit("每条选题须包含标题和原文链接两个字符串")
+            topics.append((clean_title(pair[0]), pair[1].strip()))
+
+    body = data.get("paragraphs")
+    if not isinstance(body, list) or len(body) != len(topics) or len(body) > len(CHINESE_NUMERALS):
+        raise SystemExit("正文段数与选题数须一致")
+    for i, paragraph in enumerate(body):
+        if not isinstance(paragraph, str):
+            raise SystemExit(f"第{i+1}段须为文字")
+        text = paragraph.strip()
+        if not text.startswith(CHINESE_NUMERALS[i] + "、"):
+            raise SystemExit(f"第{i+1}段缺少中文序号")
+        if re.search(r"[()（）\r\n]|https?://", text, re.I):
+            raise SystemExit(f"第{i+1}段含括号、换行或网址，请修改")
+        if (not re.match(r"^.、\d{1,2}月\d{1,2}日，据《[^《》]+》", text)
+                or text.count("《") != text.count("》") or re.search(r"》转引(?!《)", text)):
+            raise SystemExit(f"第{i+1}段请核对报道日期和媒体书名号")
+        body[i] = text
+    return topics, body
+
+
+def build_topics(path: Path, target: date, topics: list[tuple[str, str]]) -> str:
+    """Use the approved WPS field layout, including its visible URL and actual target."""
+    doc = Document(ASSETS / "topics-template.docx")
+    paragraphs = doc.paragraphs
+    heading = f"{target.month}月{target.day}日国际舆情日报选题："
+    doc.core_properties.title = heading.rstrip("：")
+    for run, value in zip(paragraphs[0].runs, (f"{target.month}月", str(target.day), "日国际舆情日报选题：")):
+        run.text = value
+    # Older manually supplied lists can have a different number of items.
+    for _ in range(6, len(topics)):
+        for source in paragraphs[3:5]:
+            doc.paragraphs[-1]._p.addnext(deepcopy(source._p))
+    for extra in doc.paragraphs[1 + 2 * len(topics):]:
+        remove_paragraph(extra)
+    paragraphs = doc.paragraphs
+    lines = [heading]
+    for i, (title, url) in enumerate(topics, 1):
+        numbered = f"{i}.{title}"
+        label, link = paragraphs[2*i-1:2*i+1]
+        label.runs[-1].text = title if i == 1 else numbered
+        link._p.xpath(".//w:instrText")[0].text = f' HYPERLINK "{url}" '
+        link._p.xpath(".//w:t")[0].text = url
+        lines.extend((numbered, url))
+    doc.save(path)
+    check = Document(path)
+    if [p.text for p in check.paragraphs] != lines or extract_topics(path) != topics:
+        raise SystemExit("选题文档与群发文字不一致")
+    fields = [field.text.strip() for field in check._element.xpath(".//w:instrText")]
+    if fields != [f'HYPERLINK "{url}"' for _, url in topics]:
+        raise SystemExit("选题文档超链接目标与显示网址不一致")
+    return "\n".join(lines)
 
 
 def replace_paragraph_text(paragraph, text: str) -> None:
@@ -212,8 +389,16 @@ def build_docx(
     if not doc.paragraphs:
         raise SystemExit(f"Template has no paragraphs: {template_path}")
 
-    header = f"第{issue}期                            {year}年{month}月{day}日"
-    replace_paragraph_text(doc.paragraphs[0], header)
+    from docx.enum.text import WD_TAB_ALIGNMENT
+    from docx.shared import Pt
+
+    header = doc.paragraphs[0]
+    section = doc.sections[0]
+    width = section.page_width - section.left_margin - section.right_margin
+    tabs = header.paragraph_format.tab_stops
+    tabs.clear_all()
+    tabs.add_tab_stop(width - Pt(2), WD_TAB_ALIGNMENT.RIGHT)
+    replace_paragraph_text(header, f"第{issue}期\t{year}年{month}月{day}日")
 
     if len(doc.paragraphs) < 2:
         raise SystemExit("Template must contain at least one body paragraph.")
@@ -249,6 +434,7 @@ def convert_docx_to_pdf(docx_path: Path, out_dir: Path) -> Path:
     soffice = require_executable("soffice")
     cmd = [
         soffice,
+        f"-env:UserInstallation={(out_dir / 'lo-profile').resolve().as_uri()}",
         "--headless",
         "--invisible",
         "--norestore",
@@ -333,7 +519,7 @@ def validate_pdf_password_and_pages(path: Path, password: str) -> int:
 
 def find_last_data_row(ws) -> int:
     for row in range(ws.max_row, 1, -1):
-        if any(ws.cell(row, col).value is not None for col in range(1, min(ws.max_column, 4) + 1)):
+        if any(ws.cell(row, col).value not in (None, "") for col in (2, 3, 4)):
             return row
     raise SystemExit("Could not find data rows in resource pool.")
 
@@ -369,46 +555,60 @@ def extend_auto_filter(ws) -> None:
         ws.auto_filter.ref = f"{col_1}{row_1}:{col_2}{ws.max_row}"
 
 
-def update_resource_pool(input_pool: Path, output_pool: Path, topics: list[tuple[str, str]]) -> None:
+def update_resource_pool(input_pool: Path, output_pool: Path, topics: list[tuple[str, str]],
+                         target: date, issue: int) -> tuple[int, int]:
+    from openpyxl.packaging.custom import StringProperty
+
     wb = load_workbook(input_pool)
     ws = wb.active
     last_row = find_last_data_row(ws)
     style_row = find_style_row(ws)
     last_serial = ws.cell(last_row, 1).value
     if not isinstance(last_serial, int):
-        raise SystemExit(f"Last serial in column A is not an integer: {last_serial!r}")
+        raise SystemExit(f"请核对资源池第{last_row}行序号：{last_serial!r}")
 
     for offset, (title, url) in enumerate(topics, start=1):
         row = last_row + offset
+        serial = last_serial + offset
+        reserved = ws.cell(row, 1).value
+        if reserved not in (None, "", serial, str(serial)):
+            raise SystemExit(f"资源池第{row}行预留序号与应填序号{serial}不一致")
+        if any(ws.cell(row, c).value not in (None, "") for c in range(2, ws.max_column+1)):
+            raise SystemExit(f"资源池第{row}行已有内容，请核查")
         copy_row_style(ws, style_row, row)
-        ws.cell(row, 1).value = last_serial + offset
+        ws.cell(row, 1).value = serial
         ws.cell(row, 2).value = title
         ws.cell(row, 3).value = url
         ws.cell(row, 3).hyperlink = url
         ws.cell(row, 4).value = "是"
-        for col in range(5, ws.max_column + 1):
-            ws.cell(row, col).value = None
 
     extend_auto_filter(ws)
+    if ISSUE_PROPERTY in wb.custom_doc_props.names:
+        del wb.custom_doc_props[ISSUE_PROPERTY]
+    wb.custom_doc_props.append(StringProperty(name=ISSUE_PROPERTY, value=f"{target.isoformat()}/{issue}"))
     wb.save(output_pool)
+    return last_row, last_serial
 
 
-def validate_xlsx(path: Path, appended_count: int) -> None:
+def validate_xlsx(path: Path, topics: list[tuple[str, str]], last_row: int,
+                  last_serial: int, target: date, issue: int) -> None:
     with zipfile.ZipFile(path) as archive:
         bad = archive.testzip()
     if bad:
         raise SystemExit(f"XLSX zip validation failed at member: {bad}")
-    wb = load_workbook(path, read_only=False, data_only=False)
-    ws = wb.active
-    first_appended = ws.max_row - appended_count + 1
-    for row in range(first_appended, ws.max_row + 1):
-        link_cell = ws.cell(row, 3)
-        if ws.cell(row, 4).value != "是":
-            raise SystemExit(f"Expected column D to be 是 at row {row}")
-        if link_cell.value and (
-            link_cell.hyperlink is None or link_cell.hyperlink.target != link_cell.value
-        ):
-            raise SystemExit(f"Hyperlink mismatch at row {row}")
+    book = load_workbook(path)
+    if book.custom_doc_props[ISSUE_PROPERTY].value != f"{target.isoformat()}/{issue}":
+        raise SystemExit("资源池期号记录与刊头不符")
+    ws = book.active
+    for i, (title, url) in enumerate(topics, 1):
+        row = last_row + i
+        values = [ws.cell(row, c).value for c in range(1, 5)]
+        if values != [last_serial + i, title, url, "是"]:
+            raise SystemExit(f"资源池第{row}行与选题不一致")
+        link = ws.cell(row, 3).hyperlink
+        if link is None or link.target != url:
+            raise SystemExit(f"资源池第{row}行超链接错误")
+    book.close()
 
 
 def render_pdf_if_requested(pdf_path: Path, password: str, render_dir: Path | None) -> None:
@@ -432,65 +632,87 @@ def output_names(month: int, day: int) -> tuple[str, str, str]:
     )
 
 
-def ensure_inputs_exist(paths: Iterable[Path]) -> None:
-    for path in paths:
-        if not path.exists():
-            raise SystemExit(f"Input not found: {path}")
+def publish(files: list[Path], out_dir: Path) -> None:
+    """Stage the full set before replacing files. Restore the prior set on a failed rerun."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir) as name:
+        staging = Path(name)
+        backups = staging / "backups"
+        backups.mkdir()
+        for source in files:
+            dest = out_dir / source.name
+            shutil.copyfile(source, staging / source.name)
+            if dest.exists():
+                shutil.copy2(dest, backups / dest.name)
+        changed = []
+        try:
+            for source in files:
+                dest = out_dir / source.name
+                (staging / source.name).replace(dest)
+                changed.append(dest)
+        except BaseException:
+            for dest in reversed(changed):
+                backup = backups / dest.name
+                if backup.exists():
+                    backup.replace(dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            raise
 
 
 def main() -> None:
     args = parse_args()
     load_runtime_dependencies()
-    ensure_inputs_exist([args.topics, args.pool, args.body_json, args.template])
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    target = report_date(args)
+    published, stamp = read_pool(args.pool)
+    issue, evidence = issue_for(args, target, stamp)
+    summary = {"date": target.isoformat(), "issue": issue, "issue_source": evidence}
+    if args.inspect_pool:
+        summary["recent_published"] = published[-12:]
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+    if issue is None:
+        raise SystemExit(evidence + "。可传入 --previous-report 或 --previous-issue。")
 
-    month, day = parse_month_day(args.topics)
-    issue = issue_for(args.year, month, day, args.issue)
-    topics = extract_topics(args.topics)
-    body = load_body(args.body_json, len(topics))
-
-    docx_name, pdf_name, pool_name = output_names(month, day)
-    final_docx = args.out_dir / docx_name
-    final_pdf = args.out_dir / pdf_name
-    final_pool = args.out_dir / pool_name
+    topics, body = read_draft(args.body_json, args.topics)
+    check_topics(topics, published)
+    label = f"{target.month}月{target.day}日国际舆情日报"
+    out = args.out_dir or Path.home() / "Desktop" / label
+    docx_name, pdf_name, pool_name = output_names(target.month, target.day)
+    names = {"topics": label + "选题.docx", "docx": docx_name, "pdf": pdf_name, "pool": pool_name}
+    inputs = {p.resolve() for p in (args.pool, args.topics, args.template) if p}
+    if any((out / name).resolve() in inputs for name in names.values()):
+        raise SystemExit("输出路径与输入重合，请改用独立的 --out-dir")
 
     with tempfile.TemporaryDirectory(prefix="international_daily_") as tmp_name:
         tmp = Path(tmp_name)
-        plain_docx = tmp / docx_name
-        plain_pdf = tmp / pdf_name
-        encrypted_docx = tmp / f"encrypted-{docx_name}"
-        encrypted_pdf = tmp / f"encrypted-{pdf_name}"
-        updated_pool = tmp / pool_name
+        staging = tmp / "ready"
+        staging.mkdir()
+        message = build_topics(staging / names["topics"], target, topics)
+        plain = tmp / docx_name
+        build_docx(args.template, plain, target.year, target.month, target.day, issue, body)
+        pdf = convert_docx_to_pdf(plain, tmp)
+        encrypt_pdf(pdf, staging / pdf_name, args.password)
+        pages = validate_pdf_password_and_pages(staging / pdf_name, args.password)
+        encrypt_docx(plain, staging / docx_name, args.password)
+        validate_docx_password(staging / docx_name, args.password)
+        for name in (docx_name, pdf_name):
+            if read_header(staging / name, args.password) != (target, issue):
+                raise SystemExit(f"{name} 刊头与目标日期或期号不一致")
+        pool = staging / pool_name
+        row, serial = update_resource_pool(args.pool, pool, topics, target, issue)
+        validate_xlsx(pool, topics, row, serial, target, issue)
+        if args.render_dir:
+            render_pdf_if_requested(staging / pdf_name, args.password, args.render_dir)
+            topic_pdf = convert_docx_to_pdf(staging / names["topics"], tmp)
+            render_pdf_if_requested(topic_pdf, "", args.render_dir)
+        publish([staging / name for name in names.values()], out)
 
-        build_docx(args.template, plain_docx, args.year, month, day, issue, body)
-        exported_pdf = convert_docx_to_pdf(plain_docx, tmp)
-        exported_pdf.replace(plain_pdf)
-
-        encrypt_pdf(plain_pdf, encrypted_pdf, args.password)
-        pages = validate_pdf_password_and_pages(encrypted_pdf, args.password)
-        encrypt_docx(plain_docx, encrypted_docx, args.password)
-        validate_docx_password(encrypted_docx, args.password)
-
-        update_resource_pool(args.pool, updated_pool, topics)
-        validate_xlsx(updated_pool, len(topics))
-
-        shutil.copyfile(encrypted_docx, final_docx)
-        shutil.copyfile(encrypted_pdf, final_pdf)
-        shutil.copyfile(updated_pool, final_pool)
-
-    render_pdf_if_requested(final_pdf, args.password, args.render_dir)
-
-    summary = {
-        "date": f"{args.year}-{month:02d}-{day:02d}",
-        "issue": issue,
-        "topics": len(topics),
-        "pages": pages,
-        "outputs": {
-            "docx": str(final_docx),
-            "pdf": str(final_pdf),
-            "pool": str(final_pool),
-        },
-    }
+    summary.update({
+        "topics": len(topics), "pages": pages,
+        "outputs": {key: str(out / name) for key, name in names.items()},
+        "group_message": message,
+    })
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

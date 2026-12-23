@@ -1,27 +1,24 @@
 # 国际日报 Skill
 
-`international-daily-report` 是一个可复用的 AI Agent 技能，用来把“国际舆情日报选题”文档和旧的“国际舆情热点日报资源池”表格，自动整理成一套日报交付物。
+把前一天的「国际舆情热点日报资源池」Excel 文件交给 `$international-daily-report`，即可编制下一期国际舆情日报。Agent 检索并核实六条涉华报道，逐条与上期事件比对，撰写中文标题和正文。脚本套用 Word 模板，核对期号、加密日报并更新资源池。
 
-典型输入：
+例如，上传 `国际舆情热点日报资源池（5月1日更新）.xlsx` 后，默认在桌面的 `5月2日国际舆情日报` 文件夹中生成四份文件。
 
-- `5月2日国际舆情日报选题.docx`
-- `国际舆情热点日报资源池（5月1日更新）.xlsx`
+| 文件 | 内容 |
+| --- | --- |
+| `5月2日国际舆情日报选题.docx` | 六条带序号的标题，每条下方是可点击的原文链接 |
+| `日报-0502.docx` | 加密的单页 Word 日报 |
+| `日报-0502.pdf` | 同版加密 PDF |
+| `国际舆情热点日报资源池（5月2日更新）.xlsx` | 追加六条已采用记录，并保存刊日和期号 |
 
-典型输出：
+聊天回复另附可直接复制到群里的纯文本，共 13 行。第一行为「5月2日国际舆情日报选题：」，之后每条标题和网址各占一行。标题、顺序和网址与选题 Word 及资源池一致。
 
-- 加密版 `日报-0502.docx`
-- 加密版 `日报-0502.pdf`
-- 已追加新选题的 `国际舆情热点日报资源池（5月2日更新）.xlsx`
+## 如何去重和顺延期号
 
-这个 Skill 采用“AI 写正文 + 脚本做确定性处理”的方式：AI Agent 负责根据选题生成日报正文，Python 脚本负责套版、导出 PDF、加密 DOCX/PDF、追加资源池表格和基础校验。
-
-## 这个 Skill 解决什么问题
-
-- 固定保留一页日报版式，避免每次手工排版。
-- 自动生成带密码的 DOCX 和 PDF。
-- 自动把新选题标题和链接追加到资源池表格尾部。
-- 自动检查常见交付错误，比如日报超过一页、XLSX 损坏、链接没有写成超链接、密码不正确。
-- 可作为 Codex Skill、Claude Code Skill，也可作为 Trae 等其他 Agent 的“说明文档 + 脚本工具包”使用。
+- Agent 比对事件主体、行动、时间和核心事实，剔除同一事件的改题、转载及不同角度报道。脚本再核查全池标为「是」的标题和链接，以及本期内部重复项。
+- 刊日取资源池文件名所示日期的次日，跨月、跨年自动顺延。期号取上期实际刊号加一，同日重做时使用同一份上期资源池。
+- 脚本查找资源池附近及桌面上的上期日报刊头，并读取工作簿自定义属性 `InternationalDailyIssue`。新版资源池自带日期和期号。首次使用旧表且找不到上期日报时，可提供已核实的上期期号。记录冲突时先核对正式刊头。
+- [正文撰写规则](international-daily-report/references/report-writing-rules.md) 规定正式汇报用语、领导人职务称谓及涉台表述。来源和转引媒体分别使用书名号，正文省去圆括号及括注。
 
 ## 目录结构
 
@@ -36,7 +33,8 @@ international-daily-report-skill/
     ├── agents/
     │   └── openai.yaml
     ├── assets/
-    │   └── daily-template.docx
+    │   ├── daily-template.docx
+    │   └── topics-template.docx
     ├── references/
     │   └── report-writing-rules.md
     └── scripts/
@@ -45,25 +43,25 @@ international-daily-report-skill/
 
 ## 环境依赖
 
-安装 Python 依赖：
+使用 Python 3.10 或更高版本，在仓库根目录安装依赖。
 
 ```bash
-python -m pip install -r requirements.txt
+python3 -m pip install -r requirements.txt
 ```
 
-还需要安装两个系统工具：
+另需以下系统工具。
 
 - LibreOffice 命令行工具：`soffice`
 - Poppler 命令行工具：`pdfinfo`、`pdftoppm`
 
-macOS（Homebrew）：
+在 macOS 上使用 Homebrew 安装。
 
 ```bash
 brew install --cask libreoffice
 brew install poppler
 ```
 
-Ubuntu / Debian：
+在 Ubuntu 或 Debian 上安装。
 
 ```bash
 sudo apt-get update
@@ -78,10 +76,10 @@ mkdir -p ~/.agents/skills
 cp -R international-daily-report-skill/international-daily-report ~/.agents/skills/
 ```
 
-之后在 Codex 里说类似这样的话即可：
+上传前一天的资源池，输入以下请求即可。
 
 ```text
-使用 $international-daily-report，根据这个选题 DOCX 和旧资源池 XLSX 生成今天的国际日报。
+用 $international-daily-report 根据这份上期资源池编制下一期日报。
 ```
 
 ## 安装到 Claude Code
@@ -96,87 +94,60 @@ cp -R international-daily-report-skill/international-daily-report ~/.claude/skil
 
 ## 在 Trae 或其他 Agent 中使用
 
-如果你的工具不原生支持 Skill，也可以这样用：
+将 [SKILL.md](international-daily-report/SKILL.md) 加入 Agent 上下文，并保留技能目录下的脚本、规则和两个 Word 模板。Agent 需要具备联网检索、读取本地文件及执行 Python 脚本的能力。
 
-1. 把 `international-daily-report/SKILL.md` 加到 Agent 上下文。
-2. 让 Agent 阅读 `international-daily-report/references/report-writing-rules.md`。
-3. 让 Agent 根据选题生成日报正文 JSON。
-4. 运行 `international-daily-report/scripts/build_international_daily.py` 生成最终文件。
+## 脚本调用
 
-## 基本工作流
+以下命令在仓库根目录运行。日常使用时，Agent 负责准备临时稿件和调用脚本，用户只需上传上期资源池。
 
-1. 准备选题 DOCX，内容为标题和链接配对。
-2. 准备前一天的资源池 XLSX。
-3. 让 AI Agent 生成正文 JSON，例如：
-
-   ```json
-   {
-     "paragraphs": [
-       "一、4月30日，据RFI报道，...",
-       "二、5月1日，据美国之音报道，..."
-     ]
-   }
-   ```
-
-4. 运行脚本：
-
-   ```bash
-   python international-daily-report/scripts/build_international_daily.py \
-     --topics "5月2日国际舆情日报选题.docx" \
-     --pool "国际舆情热点日报资源池（5月1日更新）.xlsx" \
-     --body-json /tmp/body.json \
-     --out-dir ./output
-   ```
-
-5. 在 `./output` 中查看生成文件。
-
-## 密码配置
-
-密码优先级如下：
-
-1. 命令行参数 `--password`
-2. 环境变量 `INTERNATIONAL_DAILY_PASSWORD`
-3. 默认值 `sz22222`
-
-示例：
+### 1. 查看下一期日期、期号依据和最近已采用选题
 
 ```bash
-export INTERNATIONAL_DAILY_PASSWORD="your-password"
-python international-daily-report/scripts/build_international_daily.py ...
+pool="国际舆情热点日报资源池（5月1日更新）.xlsx"
+builder="international-daily-report/scripts/build_international_daily.py"
+python3 "$builder" --pool "$pool" --inspect-pool
 ```
 
-或者：
+返回的 `date` 和 `issue` 对应待编日报，`issue_source` 说明期号依据，`recent_published` 列出最近至多 12 条已采用记录。Agent 核对上期范围后检索原文，按事件去重。
+
+### 2. 准备稿件并生成文件
+
+Agent 在临时目录准备 UTF-8 编码的 JSON。下面展示一条的结构，实际需要六组标题和原文网址，以及按「一、」至「六、」排列的六段正文。
+
+```json
+{
+  "topics": [["中文标题", "https://example.org/article"]],
+  "paragraphs": ["一、5月1日，据《媒体名称》报道，……"]
+}
+```
 
 ```bash
-python international-daily-report/scripts/build_international_daily.py ... --password "your-password"
+python3 "$builder" --pool "$pool" \
+  --body-json /tmp/body.json \
+  --out-dir ./output \
+  --render-dir /tmp/daily-preview
 ```
 
-## 脚本参数
+脚本返回 JSON。`outputs` 给出四份文件的路径，`group_message` 给出群发选题全文。Agent 解析换行后，在聊天中用一个纯文本代码块展示全文。
 
-```bash
-python international-daily-report/scripts/build_international_daily.py \
-  --topics <选题.docx> \
-  --pool <旧资源池.xlsx> \
-  --body-json <正文段落.json> \
-  --out-dir <输出目录> \
-  [--password <密码>] \
-  [--year 2026] \
-  [--issue 1156] \
-  [--template international-daily-report/assets/daily-template.docx] \
-  [--render-dir <PNG预览目录>]
-```
+| 可选参数 | 用途 |
+| --- | --- |
+| `--previous-report` | 指定上期 Word 或 PDF，脚本校验刊头日期 |
+| `--previous-issue` | 传入已核实的上期期号 |
+| `--issue` | 直接指定本期期号，与以上两个参数互斥 |
+| `--topics` | 已有本期选题 Word 时从中读取日期、标题和网址，JSON 可仅提供 `paragraphs` |
+| `--year` | 指定本期刊年，适用于补做历史日报 |
+| `--template` | 指定日报正文 Word 模板 |
+| `--out-dir` | 指定交付目录，默认使用桌面上的当期文件夹 |
+| `--render-dir` | 将选题和日报的 PNG 校样存入独立目录 |
 
-脚本会完成这些工作：
+### 密码配置
 
-- 从选题文件名解析日期，例如 `5月2日国际舆情日报选题.docx`。
-- 生成 `日报-MMDD.docx` 和 `日报-MMDD.pdf`。
-- 对 DOCX 和 PDF 加密。
-- 复制旧资源池并在尾部追加新选题。
-- 如果最终 PDF 不是 1 页，脚本会失败并提示缩短正文。
+脚本优先使用 `--password`，其次读取环境变量 `INTERNATIONAL_DAILY_PASSWORD`，最后使用脚本内置默认值。可在本机设置环境变量，供脚本读取上期加密刊头及加密当期日报。
 
 ## 资源池表格要求
 
-资源池工作簿默认使用第一个工作表，前四列应为：
+脚本读写资源池当前活动工作表的前四列。
 
 | 列 | 表头 |
 | --- | --- |
@@ -185,34 +156,15 @@ python international-daily-report/scripts/build_international_daily.py \
 | C | 链接 |
 | D | 是否写入日报 |
 
-新选题会追加到表格尾部。D 列固定写入 `是`，C 列会设置为和链接文本一致的超链接。
+新选题从最后一条有效记录接续编号，优先使用已预填下一序号的空行。D 列填入「是」，C 列超链接目标与显示的网址一致。工作簿自定义属性保存当期日期和刊号，供下次接续。
 
 ## 生成后如何检查
 
-常用检查命令：
+脚本会校验两份日报的密码和刊头、PDF 页数、选题文字与链接目标，以及新增记录和工作簿完整性。查看 `--render-dir` 中的校样，确认六条内容完整、刊头在同一行。若日报超过一页，精简正文后用原上期资源池重新生成。
+
+已在本机设置密码环境变量时，可使用以下命令复核。
 
 ```bash
 pdfinfo -upw "$INTERNATIONAL_DAILY_PASSWORD" output/日报-0502.pdf
-pdftoppm -upw "$INTERNATIONAL_DAILY_PASSWORD" -r 200 -png output/日报-0502.pdf /tmp/report-page
 unzip -t "output/国际舆情热点日报资源池（5月2日更新）.xlsx"
 ```
-
-脚本本身也会在生成过程中检查加密、页数、超链接和 XLSX 压缩包完整性。
-
-## 常见问题
-
-### 这个脚本会自动调用大模型写正文吗？
-
-不会。日报正文由你正在使用的 AI Agent 生成；脚本只负责确定性的文档、PDF、表格和加密处理。
-
-### 只能在 Codex 里用吗？
-
-不是。Claude Code 可以按 Skill 方式加载；Trae 或其他 Agent 可以把 `SKILL.md` 当作上下文说明，再调用 Python 脚本。
-
-### 仓库里包含私人日报数据吗？
-
-不包含。仓库只提供脱敏后的 DOCX 模板、规则说明和通用脚本，不包含真实日报输出和你的资源池数据。
-
-### 正文太长怎么办？
-
-如果最终 PDF 超过 1 页，脚本会报错退出。缩短 `body-json` 里的正文后重新运行即可。
